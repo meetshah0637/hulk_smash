@@ -1,0 +1,666 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Hulk Smashing Tasks</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<style>
+  html,body{margin:0;height:100%;background:#0b0f17;font-family:system-ui,Segoe UI,Roboto,Helvetica,Arial}
+  canvas{display:block;width:100vw;height:100vh;background:#131a26}
+  #hud{
+    position:fixed;left:12px;top:12px;color:#e8f0ff;font-weight:700;
+    background:rgba(10,14,22,.6);backdrop-filter:saturate(120%) blur(2px);
+    border:1px solid rgba(255,255,255,.08);border-radius:10px;padding:10px 12px;line-height:1.4
+  }
+  #hud .row{display:flex;gap:14px;align-items:center;flex-wrap:wrap}
+  #hud .tag{font-weight:600;padding:2px 8px;border-radius:999px;background:#20314f;color:#bcd3ff}
+  #hud .meter{width:180px;height:10px;border-radius:8px;background:#263246;overflow:hidden;border:1px solid #3a4a66}
+  #hud .meter>i{display:block;height:100%;background:#ff5e6c}
+  #controls{position:fixed;right:12px;top:12px;display:flex;gap:8px;z-index:2}
+  .btn{background:#1f2b43;color:#e8f0ff;border:1px solid #2a3a5b;border-radius:10px;padding:8px 10px;font-weight:700;cursor:pointer}
+  .btn.primary{background:#2e7d32;border-color:#2e7d32}
+  #overlay{position:fixed;inset:0;display:none;place-items:center;color:#fff;background:rgba(0,0,0,.45)}
+  #overlay .card{background:#0e1522;border:1px solid #27344e;border-radius:14px;padding:24px 26px;text-align:center;max-width:520px}
+  .hint{opacity:.85;font-weight:600;font-size:13px;margin-top:6px}
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+
+<div id="controls">
+  <button id="muteMusic" class="btn">🔊 Music</button>
+  <button id="muteSfx" class="btn">🔊 SFX</button>
+</div>
+
+<div id="hud">
+  <div class="row">
+    <span class="tag">Tasks +10</span>
+    <span class="tag">Boosts +5</span>
+  </div>
+  <div class="row" style="margin-top:8px">
+    <div>Score: <span id="score">0</span></div>
+    <div style="width:1px;height:16px;background:#32435f"></div>
+    <div>Tasks smashed: <span id="tasks">0</span></div>
+    <div style="width:1px;height:16px;background:#32435f"></div>
+    <div>Boosts: <span id="boosts">0</span></div>
+  </div>
+  <div class="row" style="margin-top:8px">
+    <div>Burnout meter</div>
+    <div class="meter"><i id="burnout" style="width:0%"></i></div>
+    <div>Misses: <span id="miss">0</span>/3</div>
+  </div>
+</div>
+
+<div id="overlay">
+  <div class="card">
+    <h2 style="margin:0 0 8px">Game Over</h2>
+    <div style="opacity:.85">You missed too many tasks. Ship it next sprint.</div>
+    <div style="margin-top:10px;font-weight:700">Final Score: <span id="finalScore">0</span></div>
+    <div class="hint">Move: WASD/Arrows. Jump: W/↑. Smash: Space.</div>
+    <div style="margin-top:14px;display:flex;gap:10px;justify-content:center">
+      <button id="restart" class="btn primary">Restart</button>
+      <button id="resume" class="btn">Watch background</button>
+    </div>
+  </div>
+</div>
+
+<script>
+/* =========================================================
+   Canvas + World
+   ========================================================= */
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+let W = canvas.width = innerWidth * devicePixelRatio;
+let H = canvas.height = innerHeight * devicePixelRatio;
+addEventListener('resize', () => {
+  W = canvas.width = innerWidth * devicePixelRatio;
+  H = canvas.height = innerHeight * devicePixelRatio;
+});
+const DPR = devicePixelRatio || 1;
+const GROUND_Y = () => H - 120 * DPR; // solid ground
+
+/* =========================================================
+   HUD handles
+   ========================================================= */
+const HUD = {
+  score: document.getElementById('score'),
+  tasks: document.getElementById('tasks'),
+  boosts: document.getElementById('boosts'),
+  miss: document.getElementById('miss'),
+  burn: document.getElementById('burnout'),
+  overlay: document.getElementById('overlay'),
+  final: document.getElementById('finalScore'),
+  restart: document.getElementById('restart'),
+  resume: document.getElementById('resume'),
+  muteMusic: document.getElementById('muteMusic'),
+  muteSfx: document.getElementById('muteSfx')
+};
+
+/* =========================================================
+   Input
+   ========================================================= */
+const keys = new Set();
+addEventListener('keydown', e => {
+  if (['ArrowUp','ArrowDown','ArrowLeft','ArrowRight',' '].includes(e.key) || ['w','a','s','d'].includes(e.key)) e.preventDefault();
+  keys.add(e.key.toLowerCase());
+  userActivatedAudio();
+});
+addEventListener('keyup', e => keys.delete(e.key.toLowerCase()));
+addEventListener('pointerdown', userActivatedAudio);
+
+/* =========================================================
+   Audio: steady loop music + SFX (no voice)
+   ========================================================= */
+let audioCtx = null, musicGain, sfxGain, musicSource = null;
+let sfxMuted = false, musicMuted = false;
+
+function ensureAudio() {
+  if (!audioCtx) {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    musicGain = audioCtx.createGain();
+    sfxGain = audioCtx.createGain();
+    musicGain.gain.value = 0.35;
+    sfxGain.gain.value = 0.9;
+    musicGain.connect(audioCtx.destination);
+    sfxGain.connect(audioCtx.destination);
+  }
+}
+function userActivatedAudio(){
+  ensureAudio();
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+  if (!musicSource && !musicMuted) startMusicLoop();
+}
+HUD.muteMusic.onclick = () => {
+  musicMuted = !musicMuted;
+  HUD.muteMusic.textContent = musicMuted ? '🔇 Music' : '🔊 Music';
+  if (musicMuted) stopMusicLoop(); else startMusicLoop();
+};
+HUD.muteSfx.onclick = () => {
+  sfxMuted = !sfxMuted;
+  HUD.muteSfx.textContent = sfxMuted ? '🔇 SFX' : '🔊 SFX';
+};
+
+/* --- Smash SFX (thud) --- */
+function playSmashThud() {
+  if (sfxMuted) return;
+  ensureAudio();
+  const t0 = audioCtx.currentTime;
+  // Low thud
+  const osc = audioCtx.createOscillator();
+  const gain = audioCtx.createGain();
+  osc.type = 'triangle';
+  osc.frequency.setValueAtTime(140, t0);
+  osc.frequency.exponentialRampToValueAtTime(55, t0 + 0.18);
+  gain.gain.setValueAtTime(0.9, t0);
+  gain.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.22);
+  osc.connect(gain).connect(sfxGain);
+  osc.start(t0);
+  osc.stop(t0 + 0.25);
+  // Noise burst
+  const bufferSize = 0.08 * audioCtx.sampleRate;
+  const buffer = audioCtx.createBuffer(1, bufferSize, audioCtx.sampleRate);
+  const data = buffer.getChannelData(0);
+  for (let i=0;i<bufferSize;i++) data[i] = (Math.random()*2-1) * (1 - i/bufferSize);
+  const noise = audioCtx.createBufferSource();
+  noise.buffer = buffer;
+  const nGain = audioCtx.createGain();
+  nGain.gain.setValueAtTime(0.5, t0);
+  nGain.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.08);
+  noise.connect(nGain).connect(sfxGain);
+  noise.start(t0);
+}
+
+/* --- Build a steady energetic 2‑bar loop buffer and play it on repeat --- */
+function startMusicLoop(){
+  ensureAudio();
+  stopMusicLoop();
+  const bpm = 124;                 // steady tempo
+  const beatsPerBar = 4;
+  const bars = 2;
+  const secondsPerBeat = 60 / bpm;
+  const duration = beatsPerBar * bars * secondsPerBeat; // 2 bars
+  const sr = audioCtx.sampleRate;
+  const len = Math.floor(duration * sr);
+  const buf = audioCtx.createBuffer(2, len, sr); // stereo
+
+  // Helpers
+  function writeKick(arr, t, dur=0.12){
+    const start = Math.floor(t*sr), n = Math.floor(dur*sr);
+    for (let i=0;i<n && start+i<len;i++){
+      const x = i/n;
+      const env = Math.exp(-8*x);
+      const freq = 140*Math.pow(2,-2.5*x); // drop
+      const phase = 2*Math.PI*freq*(i/sr);
+      arr[start+i] += Math.sin(phase)*0.8*env;
+    }
+  }
+  function writeSnare(arr, t, dur=0.08){
+    const start = Math.floor(t*sr), n = Math.floor(dur*sr);
+    for (let i=0;i<n && start+i<len;i++){
+      const x = i/n;
+      const env = Math.exp(-10*x);
+      const noise = (Math.random()*2-1);
+      arr[start+i] += noise*0.5*env;
+    }
+  }
+  function writeHat(arr, t, dur=0.03){
+    const start = Math.floor(t*sr), n = Math.floor(dur*sr);
+    for (let i=0;i<n && start+i<len;i++){
+      const x = i/n;
+      const env = Math.exp(-12*x);
+      const noise = (Math.random()*2-1);
+      arr[start+i] += noise*0.25*env;
+    }
+  }
+  function writeBass(arr, t, dur, midi){
+    // square bass with quick attack/decay
+    const freq = 440 * Math.pow(2, (midi-69)/12);
+    const start = Math.floor(t*sr), n = Math.floor(dur*sr);
+    let ph = 0, incr = 2*Math.PI*freq/sr;
+    for (let i=0;i<n && start+i<len;i++){
+      const x = i/n;
+      const env = Math.sin(Math.PI*Math.min(1,x))**0.6 * Math.exp(-2*x);
+      ph += incr;
+      const sq = Math.sign(Math.sin(ph));
+      arr[start+i] += sq * 0.2 * env;
+    }
+  }
+  function clampStereo(L,R){
+    for (let i=0;i<len;i++){
+      L[i] = Math.max(-1, Math.min(1, L[i]));
+      R[i] = Math.max(-1, Math.min(1, R[i]));
+    }
+  }
+
+  const L = buf.getChannelData(0);
+  const R = buf.getChannelData(1);
+
+  // Drum pattern: kick on 1 & (3+), snare on 2 & 4, steady 16th hats
+  for (let b=0;b<beatsPerBar*bars;b++){
+    const tBeat = b * secondsPerBeat;
+    for (let s=0;s<4;s++) writeHat(L, tBeat + s*(secondsPerBeat/4), 0.03);
+    for (let s=0;s<4;s++) writeHat(R, tBeat + s*(secondsPerBeat/4), 0.03);
+  }
+  writeKick(L, 0.0); writeKick(R, 0.0);
+  writeKick(L, secondsPerBeat*2.5); writeKick(R, secondsPerBeat*2.5);
+  writeSnare(L, secondsPerBeat*1.0); writeSnare(R, secondsPerBeat*1.0);
+  writeSnare(L, secondsPerBeat*3.0); writeSnare(R, secondsPerBeat*3.0);
+
+  // Bass riff across 2 bars (C2–G2–Bb1–C2 feel)
+  const eighth = secondsPerBeat/2;
+  const bassLine = [
+    [0*eighth, 2*eighth, 36], [2*eighth, 2*eighth, 43],
+    [4*eighth, 2*eighth, 34], [6*eighth, 2*eighth, 36],
+    [8*eighth, 2*eighth, 36], [10*eighth,2*eighth, 43],
+    [12*eighth,2*eighth, 34], [14*eighth,2*eighth, 36]
+  ];
+  bassLine.forEach(([t,d,n])=>{ writeBass(L,t,d,n); writeBass(R,t,d,n); });
+
+  clampStereo(L,R);
+
+  // Play
+  musicSource = audioCtx.createBufferSource();
+  musicSource.buffer = buf;
+  musicSource.loop = true;
+  musicSource.connect(musicGain);
+  musicSource.start();
+}
+function stopMusicLoop(){
+  if (musicSource){
+    try{ musicSource.stop(); }catch(_){}
+    musicSource.disconnect();
+    musicSource = null;
+  }
+}
+
+/* =========================================================
+   Game State
+   ========================================================= */
+const state = {
+  running: true,
+  time: 0,
+  scroll: 3.2 * DPR,   // readable pace
+  score: 0,
+  tasks: 0,
+  boosts: 0,
+  missed: 0,
+  maxMiss: 3,
+  difficultyTimer: 0
+};
+function resetGame() {
+  state.running = true;
+  state.time = 0;
+  state.scroll = 3.2 * DPR;
+  state.score = 0;
+  state.tasks = 0;
+  state.boosts = 0;
+  state.missed = 0;
+  state.difficultyTimer = 0;
+  hulk.reset();
+  tasks.length = 0;
+  boosts.length = 0;
+  particles.length = 0;
+  smashRings.length = 0;
+  HUD.overlay.style.display = 'none';
+  if (!musicMuted && !musicSource) startMusicLoop();
+}
+
+/* =========================================================
+   Player
+   ========================================================= */
+const GRAVITY = 0.85 * DPR;
+const hulk = {
+  x: 180 * DPR, y: GROUND_Y(), vy: 0,
+  w: 60 * DPR, h: 84 * DPR,
+  onGround: true, smashing: false, smashTimer: 0, facing: 1,
+  reset(){ this.y = GROUND_Y() - this.h; this.vy=0; this.onGround=true; this.smashing=false; this.smashTimer=0; },
+  input(){
+    const left  = keys.has('arrowleft') || keys.has('a');
+    const right = keys.has('arrowright')|| keys.has('d');
+    const up    = keys.has('arrowup')   || keys.has('w');
+    const space = keys.has(' ');
+
+    if (left)  { this.x -= 3.0*DPR; this.facing = -1; }
+    if (right) { this.x += 3.0*DPR; this.facing = 1; }
+    this.x = Math.max(40*DPR, Math.min(this.x, W - 120*DPR));
+
+    if (up && this.onGround){ this.vy = -14 * DPR; this.onGround = false; }
+    if (space && !this.smashing){ this.smashing = true; this.smashTimer = 12; }
+  },
+  update(){
+    this.input();
+    this.vy += GRAVITY; this.y += this.vy;
+    if (this.y + this.h >= GROUND_Y()){ this.y = GROUND_Y() - this.h; this.vy = 0; this.onGround = true; }
+    if (this.smashing){
+      this.smashTimer--;
+      if (this.smashTimer === 10) smashRings.push(makeSmashRing(this.x + this.w*0.6, this.y + this.h*0.6));
+      if (this.smashTimer <= 0) this.smashing = false;
+    }
+  },
+  draw(){
+    const xx = this.x|0, yy = this.y|0;
+    // Shadow
+    ctx.fillStyle = 'rgba(0,0,0,0.25)';
+    ctx.beginPath(); ctx.ellipse(xx + this.w/2, GROUND_Y() + 6*DPR, this.w*0.45, 8*DPR, 0, 0, Math.PI*2); ctx.fill();
+    // Body
+    const isSmash = this.smashing && this.smashTimer >= 4;
+    ctx.fillStyle = '#25a041'; ctx.fillRect(xx, yy + 14*DPR, this.w, this.h - 14*DPR);
+    ctx.fillStyle = '#1f8b39'; ctx.fillRect(xx + this.w*0.35, yy - 8*DPR, this.w*0.3, 22*DPR);
+    ctx.fillStyle = '#0d0d0d'; ctx.fillRect(xx + this.w*0.35, yy - 8*DPR, this.w*0.3, 5*DPR);
+    ctx.fillStyle = '#5b3aa8'; ctx.fillRect(xx, yy + this.h*0.62, this.w, this.h*0.38);
+    ctx.fillStyle = '#25a041';
+    ctx.fillRect(xx + (this.facing>0? -6*DPR: this.w-6*DPR), yy + 24*DPR, 12*DPR, 36*DPR);
+    if (isSmash){
+      const fx = this.facing>0 ? xx + this.w + 6*DPR : xx - 18*DPR;
+      const fy = yy + 8*DPR;
+      ctx.fillRect(fx, fy, 14*DPR, 40*DPR);
+      ctx.fillStyle = '#1f8b39'; ctx.fillRect(fx - (this.facing>0?0:6*DPR), fy - 10*DPR, 20*DPR, 16*DPR);
+    } else {
+      ctx.fillStyle = '#25a041'; ctx.fillRect(xx + (this.facing>0? this.w: -10*DPR), yy + 36*DPR, 10*DPR, 36*DPR);
+    }
+    ctx.lineWidth = 2*DPR; ctx.strokeStyle = 'rgba(0,0,0,0.35)';
+    ctx.strokeRect(xx, yy + 14*DPR, this.w, this.h - 14*DPR);
+  },
+  hitbox(){ const expand = this.smashing ? 16*DPR : 0; return {x:this.x - 6*DPR, y:this.y, w:this.w + expand, h:this.h}; }
+};
+
+/* =========================================================
+   Tasks (non‑redundant via shuffled bag) & Boosts
+   ========================================================= */
+const TASK_NAMES = [
+  'Investor Deck','Hiring Fires','Customer Escalation','Feature Bug','Vendor Negotiation',
+  'Monthly Metrics','Board Update','Roadmap Drift','Scope Creep','Cashflow Crunch',
+  'Server Outage','Churn Warning','Pricing Experiment','Compliance Review','Security Patch',
+  'OKR Planning','Beta Feedback','Marketing Launch','UX Research','Partnership Deal',
+  'Data Migration','Infra Cost Spikes','A/B Test Readout','Onboarding Dropoff'
+];
+let taskBag = [];
+function shuffle(a){ for (let i=a.length-1;i>0;i--){ const j=(Math.random()*(i+1))|0; [a[i],a[j]]=[a[j],a[i]]; } return a; }
+function nextTaskName(){
+  if (taskBag.length === 0) taskBag = shuffle(TASK_NAMES.slice());
+  return taskBag.pop();
+}
+function makeTask(x){
+  const h = 50*DPR + Math.random()*30*DPR;
+  const w = 36*DPR + Math.random()*18*DPR;
+  const y = GROUND_Y() - h;
+  const name = nextTaskName(); // guaranteed non‑redundant until bag resets
+  return {x, y, w, h, name, hit:false, passed:false, bob: Math.random()*Math.PI*2};
+}
+function drawTask(t){
+  const label = t.name;
+  ctx.font = `${16*DPR}px "Segoe UI",Arial`;
+  const tw = ctx.measureText(label).width + 22*DPR;
+  const th = 26*DPR;
+  const lx = t.x + t.w/2 - tw/2;
+  const ly = t.y - th - 8*DPR;
+  // High contrast pill
+  roundRect(lx, ly, tw, th, 12*DPR, '#061126', 0.95);
+  ctx.lineWidth = 2*DPR; ctx.strokeStyle = 'rgba(255,255,255,0.22)'; roundRectStroke(lx, ly, tw, th, 12*DPR);
+  ctx.save(); ctx.textAlign='center'; ctx.textBaseline='middle';
+  ctx.lineWidth = 5*DPR; ctx.strokeStyle = 'rgba(0,0,0,0.65)'; ctx.strokeText(label, t.x + t.w/2, ly + th/2 + 1*DPR);
+  ctx.fillStyle = '#f4fbff'; ctx.fillText(label, t.x + t.w/2, ly + th/2 + 1*DPR); ctx.restore();
+  // Body
+  const bob = Math.sin(state.time*0.06 + t.bob) * 1.5*DPR;
+  ctx.fillStyle = t.hit ? '#2c8240' : '#f1b82d';
+  ctx.fillRect(t.x, t.y + bob, t.w, t.h);
+  ctx.fillStyle = '#8b5e00'; ctx.fillRect(t.x + 6*DPR, t.y + 10*DPR + bob, t.w-12*DPR, 8*DPR);
+}
+const tasks = [];
+let nextTaskAt = 0;
+function spawnTaskIfNeeded(dt){
+  nextTaskAt -= dt;
+  if (nextTaskAt <= 0){
+    tasks.push(makeTask(W + 40*DPR));
+    nextTaskAt = 1200 + Math.random()*800;                     // readable spacing
+    nextTaskAt /= (1 + Math.min(1.1, (state.time/70000)));     // gentle ramp only
+  }
+}
+
+/* Boosts */
+const boosts = [];
+function makeBoost(x){
+  const r = 10*DPR;
+  const y = GROUND_Y() - 80*DPR - Math.random()*60*DPR;
+  const kind = ['Coffee','Meeting-Free','Budget OK'][Math.random()*3|0];
+  return {x, y, r, kind, t:0};
+}
+let nextBoostAt = 3000;
+function spawnBoostIfNeeded(dt){
+  nextBoostAt -= dt;
+  if (nextBoostAt <= 0){
+    boosts.push(makeBoost(W + 80*DPR));
+    nextBoostAt = 2500 + Math.random()*2500;
+  }
+}
+
+/* =========================================================
+   FX
+   ========================================================= */
+const particles = [];
+function spawnBoom(x,y,baseColor='#ffe28a'){
+  const N = 24;
+  for (let i=0;i<N;i++){
+    const a = (i/N)*Math.PI*2;
+    const sp = 2 + Math.random()*3;
+    particles.push({ x, y, vx: Math.cos(a)*sp*DPR, vy: Math.sin(a)*sp*DPR,
+      life: 22 + (Math.random()*10|0), color: baseColor, size: 2*DPR + Math.random()*2*DPR });
+  }
+  popTexts.push(makePopText('+10', x, y - 10*DPR));
+}
+function updateParticles(){
+  for (let i=particles.length-1;i>=0;i--){
+    const p = particles[i];
+    p.x += p.vx; p.y += p.vy; p.vy += 0.08*DPR; p.life--;
+    if (p.life<=0) particles.splice(i,1);
+  }
+}
+function drawParticles(){
+  for (const p of particles){
+    ctx.globalAlpha = Math.max(0, p.life/28);
+    ctx.fillStyle = p.color; ctx.fillRect(p.x, p.y, p.size, p.size);
+  }
+  ctx.globalAlpha = 1;
+}
+const smashRings = [];
+function makeSmashRing(x,y){ return {x,y,r:6*DPR, max:70*DPR, alpha:1}; }
+function updateRings(){
+  for (let i=smashRings.length-1;i>=0;i--){
+    const s = smashRings[i]; s.r += 6*DPR; s.alpha -= 0.06;
+    if (s.r > s.max || s.alpha<=0) smashRings.splice(i,1);
+  }
+}
+function drawRings(){
+  for (const s of smashRings){
+    ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, Math.PI*2);
+    ctx.strokeStyle = `rgba(255,255,255,${Math.max(0,s.alpha)})`;
+    ctx.lineWidth = 3*DPR; ctx.stroke();
+  }
+}
+const popTexts = [];
+function makePopText(txt,x,y){ return {txt,x,y,t:0}; }
+function updatePopTexts(){
+  for (let i=popTexts.length-1;i>=0;i--){
+    const P = popTexts[i]; P.t++; P.y -= 0.9*DPR; if (P.t>36) popTexts.splice(i,1);
+  }
+}
+function drawPopTexts(){
+  for (const P of popTexts){
+    ctx.save();
+    ctx.font = `${18*DPR}px Impact,Arial Black,Arial`;
+    ctx.textAlign='center'; ctx.textBaseline='middle';
+    const a = Math.max(0, 1 - P.t/36);
+    ctx.globalAlpha = a;
+    ctx.lineWidth = 5*DPR; ctx.strokeStyle = 'rgba(0,0,0,0.6)';
+    ctx.strokeText(P.txt, P.x, P.y);
+    ctx.fillStyle = '#ffef6a'; ctx.fillText(P.txt, P.x, P.y);
+    ctx.restore();
+  }
+}
+
+/* =========================================================
+   Background (parallax, no gaps)
+   ========================================================= */
+const bgLayers = [
+  {speed: 0.2, color:'#0f1724', bands:[80,110,90]},
+  {speed: 0.4, color:'#122036', bands:[70,60,100]},
+  {speed: 0.8, color:'#172a47', bands:[50,40,70]}
+];
+const bgOffsets = bgLayers.map(_=>0);
+function drawBackground(dt){
+  const g = ctx.createLinearGradient(0,0,0,H);
+  g.addColorStop(0,'#0f1523'); g.addColorStop(1,'#0b1020');
+  ctx.fillStyle = g; ctx.fillRect(0,0,W,H);
+  bgLayers.forEach((L,i)=>{
+    bgOffsets[i] = (bgOffsets[i] + state.scroll*L.speed) % (W);
+    ctx.fillStyle = L.color;
+    let x = -bgOffsets[i];
+    while (x < W){
+      const bw = 120*DPR;
+      const bh = H*0.35 + Math.sin((x+ i*77)/180)*40*DPR + L.bands[i%L.bands.length];
+      ctx.fillRect(x, H - bh - 140*DPR, bw, bh);
+      for (let wy = H - bh - 120*DPR; wy < H - 180*DPR; wy += 18*DPR){
+        for (let wx = x+10*DPR; wx < x + bw-10*DPR; wx += 22*DPR){
+          ctx.fillStyle = Math.random()<0.15 ? '#ffdd55' : '#304361';
+          ctx.fillRect(wx, wy, 10*DPR, 6*DPR);
+        }
+      }
+      x += bw;
+    }
+  });
+  ctx.fillStyle = '#0e1726';
+  ctx.fillRect(0, GROUND_Y(), W, H - GROUND_Y());
+  ctx.fillStyle = '#1b2942';
+  for (let x=0; x<W; x+= 40*DPR) ctx.fillRect(x - (state.time%40), GROUND_Y()+30*DPR, 20*DPR, 3*DPR);
+}
+
+/* =========================================================
+   Collision helpers
+   ========================================================= */
+function intersects(a,b){ return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y; }
+function circleHitsRect(cx,cy,cr, r){
+  const nx = Math.max(r.x, Math.min(cx, r.x + r.w));
+  const ny = Math.max(r.y, Math.min(cy, r.y + r.h));
+  const dx = cx - nx, dy = cy - ny;
+  return (dx*dx + dy*dy) <= cr*cr;
+}
+
+/* =========================================================
+   Game loop
+   ========================================================= */
+let last = performance.now();
+function loop(now){
+  const dt = now - last; last = now;
+  if (state.running) update(dt);
+  render(dt);
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+function update(dt){
+  state.time += dt;
+  state.difficultyTimer += dt;
+  if (state.difficultyTimer > 5500){
+    state.scroll += 0.18 * DPR; // gentle ramp
+    state.difficultyTimer = 0;
+  }
+
+  hulk.update();
+  spawnTaskIfNeeded(dt);
+  spawnBoostIfNeeded(dt);
+
+  // Tasks
+  for (let i=tasks.length-1;i>=0;i--){
+    const t = tasks[i];
+    t.x -= state.scroll;
+    if (!t.hit && !t.passed){
+      if (hulk.smashing){
+        const hb = hulk.hitbox();
+        const ring = smashRings[smashRings.length-1];
+        const ringHit = ring && circleHitsRect(ring.x, ring.y, ring.r, {x:t.x, y:t.y, w:t.w, h:t.h});
+        if (intersects(hb, {x:t.x, y:t.y, w:t.w, h:t.h}) || ringHit){
+          t.hit = true;
+          state.score += 10; state.tasks += 1; state.missed = 0;
+          playSmashThud();
+          spawnBoom(t.x + t.w/2, t.y + t.h*0.4);
+        }
+      }
+    }
+    if (!t.hit && !t.passed && t.x + t.w < hulk.x - 8*DPR){
+      t.passed = true; state.missed += 1; if (state.missed >= state.maxMiss) gameOver();
+    }
+    if (t.x + t.w < -40*DPR || (t.hit && t.x + t.w < 0)) tasks.splice(i,1);
+  }
+
+  // Boosts
+  for (let i=boosts.length-1;i>=0;i--){
+    const b = boosts[i];
+    b.x -= state.scroll * 0.92; b.t += dt;
+    const hb = hulk.hitbox();
+    const rRect = {x:b.x-b.r, y:b.y-b.r, w:b.r*2, h:b.r*2};
+    if (intersects(hb, rRect)){
+      state.score += 5; state.boosts += 1;
+      popTexts.push(makePopText('+5', b.x, b.y));
+      boosts.splice(i,1);
+      continue;
+    }
+    if (b.x + b.r < -20*DPR) boosts.splice(i,1);
+  }
+
+  // FX + HUD
+  updateParticles(); updateRings(); updatePopTexts();
+  HUD.score.textContent = state.score;
+  HUD.tasks.textContent = state.tasks;
+  HUD.boosts.textContent = state.boosts;
+  HUD.miss.textContent = state.missed;
+  HUD.burn.style.width = `${(state.missed/state.maxMiss)*100}%`;
+}
+
+function render(dt){
+  drawBackground(dt);
+  for (const b of boosts){
+    ctx.globalAlpha = 0.35 + 0.25*Math.sin(b.t*0.01);
+    ctx.beginPath(); ctx.arc(b.x, b.y, b.r*1.8, 0, Math.PI*2); ctx.fillStyle = '#6ad6ff'; ctx.fill();
+    ctx.globalAlpha = 1;
+    ctx.beginPath(); ctx.arc(b.x, b.y, b.r, 0, Math.PI*2); ctx.fillStyle = '#b7ecff'; ctx.fill();
+    ctx.lineWidth = 2*DPR; ctx.strokeStyle = '#173e64'; ctx.stroke();
+  }
+  for (const t of tasks) drawTask(t);
+  drawRings();
+  hulk.draw();
+  drawParticles();
+  drawPopTexts();
+}
+
+/* =========================================================
+   Game Over
+   ========================================================= */
+function gameOver(){ state.running = false; HUD.final.textContent = state.score; HUD.overlay.style.display = 'grid'; stopMusicLoop(); }
+HUD.restart.onclick = () => { resetGame(); };
+HUD.resume.onclick = () => { HUD.overlay.style.display='none'; };
+
+/* =========================================================
+   Helpers
+   ========================================================= */
+function roundRect(x,y,w,h,r, fill='#000', alpha=0.8){
+  ctx.save(); ctx.globalAlpha = alpha; ctx.beginPath();
+  ctx.moveTo(x+r, y); ctx.arcTo(x+w, y, x+w, y+h, r);
+  ctx.arcTo(x+w, y+h, x, y+h, r); ctx.arcTo(x, y+h, x, y, r);
+  ctx.arcTo(x, y, x+w, y, r); ctx.closePath(); ctx.fillStyle = fill; ctx.fill();
+  ctx.restore();
+}
+function roundRectStroke(x,y,w,h,r){
+  ctx.beginPath();
+  ctx.moveTo(x+r, y); ctx.arcTo(x+w, y, x+w, y+h, r);
+  ctx.arcTo(x+w, y+h, x, y+h, r); ctx.arcTo(x, y+h, x, y, r);
+  ctx.arcTo(x, y, x+w, y, r); ctx.closePath(); ctx.stroke();
+}
+
+/* =========================================================
+   Start hint
+   ========================================================= */
+const startMsg = {txt:'Space to Smash', x:220*DPR, y: GROUND_Y() - 120*DPR, t:0};
+popTexts.push(startMsg);
+</script>
+</body>
+</html>
